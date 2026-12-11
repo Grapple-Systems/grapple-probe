@@ -2,28 +2,91 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::{field, proto};
-use futures::io::{AsyncReadExt, AsyncWriteExt};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[cfg(any(feature = "wasm", feature = "node"))]
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "node")]
+use napi_derive::napi;
 
 pub use proto::ResetType;
 
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
-    PermissionDenied,
-    DeviceDoesntHaveCMSIS,
-    ConfigValueError,
-    USBError,
+    Host(HostError),
+    Probe(ProbeError),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HostError {
+    NotFound,
+    Permission,
+    Busy,
+    Transport,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProbeError {
+    MissingCMSIS,
+    MissingSerial,
     Timeout,
+    ParseError,
+    UnexpectedResponse,
     ValueError,
+    ConfigValueError,
 }
 
 impl From<nusb::Error> for Error {
     fn from(value: nusb::Error) -> Self {
-        match value.kind() {
-            nusb::ErrorKind::PermissionDenied => Error::PermissionDenied,
-            _ => Error::USBError,
-        }
+        let kind = match value.kind() {
+            nusb::ErrorKind::NotFound => HostError::NotFound,
+            nusb::ErrorKind::PermissionDenied => HostError::Permission,
+            nusb::ErrorKind::Busy => HostError::Busy,
+            _ => HostError::Transport,
+        };
+        Error::Host(kind)
     }
 }
+
+impl From<nusb::transfer::TransferError> for Error {
+    fn from(_: nusb::transfer::TransferError) -> Self {
+        Error::Host(HostError::Transport)
+    }
+}
+
+impl From<nusb::GetDescriptorError> for Error {
+    fn from(_: nusb::GetDescriptorError) -> Self {
+        Error::Host(HostError::Transport)
+    }
+}
+
+impl From<nusb::ActiveConfigurationError> for Error {
+    fn from(_: nusb::ActiveConfigurationError) -> Self {
+        Error::Host(HostError::Transport)
+    }
+}
+
+impl From<nusb::io::ExpectedShortPacket> for Error {
+    fn from(_: nusb::io::ExpectedShortPacket) -> Self {
+        Error::Host(HostError::Transport)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(_: std::io::Error) -> Self {
+        Error::Host(HostError::Transport)
+    }
+}
+
+/// Known Grapple Probe device selectors.
+pub const PROBE_SELECTORS: [nusb::DeviceSelector; 1] = [
+    nusb::DeviceSelector::all().with_vid_pid(0x1209, 0x4853),
+];
 
 pub struct GrappleProbe {
     dev: nusb::DeviceInfo,
@@ -31,22 +94,22 @@ pub struct GrappleProbe {
 
 impl GrappleProbe {
     /// Enumerate all the Grapple Probes.
-    pub async fn all() -> impl Iterator<Item = GrappleProbe> {
-        nusb::list_devices()
-            .await
-            .expect("couldn't list usb devices")
-            .filter(|dev| dev.product_string().is_some_and(|prod_str| prod_str.starts_with("Grapple Probe")))
-            .map(|dev| GrappleProbe { dev })
+    pub async fn all() -> Result<impl Iterator<Item = GrappleProbe>, Error> {
+        Ok(nusb::list_devices()
+            .await?
+            .filter(|dev| PROBE_SELECTORS.iter().any(|s| dev.matches(s)))
+            .map(|dev| GrappleProbe { dev }))
     }
 
     /// Enumerate all the Grapple Probes (blocking).
-    pub fn all_blocking() -> impl Iterator<Item = GrappleProbe> {
-        smol::block_on(Self::all())
+    #[cfg(feature = "std")]
+    pub fn all_blocking() -> Result<impl Iterator<Item = GrappleProbe>, Error> {
+        block_on(Self::all())
     }
 
     /// Get the serial number.
-    pub fn get_serial_number(&self) -> &str {
-        self.dev.serial_number().expect("device doesn't have serial number")
+    pub fn get_serial_number(&self) -> Result<&str, Error> {
+        self.dev.serial_number().ok_or(Error::Probe(ProbeError::MissingSerial))
     }
 
     /// Open the cmsis dap interface.  When this is open the probe can't be used as a debugger.
@@ -55,23 +118,33 @@ impl GrappleProbe {
         if let Some(if_info) = if_info {
             let dev = self.dev.open().await.map_err(Error::from)?;
             let iface = dev.claim_interface(if_info.interface_number()).await.map_err(Error::from)?;
-            let mut eps = iface.descriptor().ok_or(Error::DeviceDoesntHaveCMSIS)?.endpoints();
-            let tx_addr = eps.next().ok_or(Error::DeviceDoesntHaveCMSIS)?.address();
-            let rx_addr = eps.next().ok_or(Error::DeviceDoesntHaveCMSIS)?.address();
+            let mut eps = iface.descriptor().ok_or(Error::Probe(ProbeError::MissingCMSIS))?.endpoints();
+            let tx_addr = eps.next().ok_or(Error::Probe(ProbeError::MissingCMSIS))?.address();
+            let rx_addr = eps.next().ok_or(Error::Probe(ProbeError::MissingCMSIS))?.address();
             let tx = iface.endpoint::<nusb::transfer::Bulk, nusb::transfer::Out>(tx_addr).unwrap().writer(64);
             let mut rx = iface.endpoint::<nusb::transfer::Bulk, nusb::transfer::In>(rx_addr).unwrap().reader(64);
 			rx.set_read_timeout(std::time::Duration::from_secs(1));
 
             Ok(GrappleProbeSession { rx, tx, power_config: None })
         } else {
-            Err(Error::DeviceDoesntHaveCMSIS)
+            Err(Error::Probe(ProbeError::MissingCMSIS))
         }
     }
 
     /// Open the cmsis dap interface (blocking).  When this is open the probe can't be used as a debugger.
+    #[cfg(feature = "std")]
     pub fn open_cmsis_dap_blocking(&self) -> Result<GrappleProbeSession, Error> {
-        smol::block_on(self.open_cmsis_dap())
+        block_on(self.open_cmsis_dap())
     }
+}
+
+// Run an async function as a blocking function
+#[cfg(feature = "std")]
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("couldn't build tokio runtime")
+        .block_on(f)
 }
 
 impl GrappleProbeSession {
@@ -79,21 +152,22 @@ impl GrappleProbeSession {
     pub async fn get_firmware_version(&mut self) -> Result<String, Error> {
         let req = [0x00u8, 0x09];
 
-        self.tx.write_all(&req).await.or(Err(Error::USBError))?;
-        self.tx.flush().await.or(Err(Error::USBError))?;
+        self.tx.write_all(&req).await?;
+        self.tx.flush().await?;
         let mut buf = [0u8; 64];
-        let read_size = self.rx.read(&mut buf).await.or(Err(Error::Timeout))?;
+        let read_size = self.rx.read(&mut buf).await.or(Err(Error::Probe(ProbeError::Timeout)))?;
         if read_size >= 2 && buf[0] == 0 {
             let fw_ver_len = (buf[1] as usize).min(read_size - 2);
-            String::from_utf8(buf[2..2+fw_ver_len].to_vec()).or(Err(Error::ValueError))
+            String::from_utf8(buf[2..2+fw_ver_len].to_vec()).or(Err(Error::Probe(ProbeError::ValueError)))
         } else {
-            Err(Error::Timeout)
+            Err(Error::Probe(ProbeError::UnexpectedResponse))
         }
     }
 
     /// Get the firmware version (blocking).
+    #[cfg(feature = "std")]
     pub fn get_firmware_version_blocking(&mut self) -> Result<String, Error> {
-        smol::block_on(self.get_firmware_version())
+        block_on(self.get_firmware_version())
     }
 
     /// Get the current status.
@@ -109,13 +183,14 @@ impl GrappleProbeSession {
                 signal_mv: res.get_signal_voltage(),
             })
         } else {
-            Err(Error::Timeout)
+            Err(Error::Probe(ProbeError::UnexpectedResponse))
         }
     }
 
     /// Get the current status (blocking).
+    #[cfg(feature = "std")]
     pub fn get_status_blocking(&mut self) -> Result<Status, Error> {
-        smol::block_on(self.get_status())
+        block_on(self.get_status())
     }
 
     /// Get the power configuration.  This lazy loads from the device.
@@ -136,8 +211,9 @@ impl GrappleProbeSession {
     }
 
     /// Get the power configuration (blocking).  This lazy loads from the device.
+    #[cfg(feature = "std")]
     pub fn get_power_config_blocking(&mut self) -> Result<&PowerControl, Error> {
-        smol::block_on(self.get_power_config())
+        block_on(self.get_power_config())
     }
 
     /// Modify the power control parameters from the probe.
@@ -154,8 +230,9 @@ impl GrappleProbeSession {
     }
 
     /// Modify the power control parameters from the probe (blocking).
+    #[cfg(feature = "std")]
     pub fn modify_power_config_blocking<F: Fn(&mut PowerControl) -> bool>(&mut self, func: F) -> Result<(), Error> {
-        smol::block_on(self.modify_power_config(func))
+        block_on(self.modify_power_config(func))
     }
 
     /// Read a raw configuration field.
@@ -170,16 +247,17 @@ impl GrappleProbeSession {
             if res.get_status() == 0 && res.get_field_id() == field {
                 Ok(res.get_data().to_vec())
             } else {
-                Err(Error::Timeout)
+                Err(Error::Probe(ProbeError::ValueError))
             }
         } else {
-            Err(Error::Timeout)
+            Err(Error::Probe(ProbeError::UnexpectedResponse))
         }
     }
 
     /// Read a raw configuration field (blocking).
+    #[cfg(feature = "std")]
     pub fn read_field_blocking(&mut self, field: u8) -> Result<Vec<u8>, Error> {
-        smol::block_on(self.read_field(field))
+        block_on(self.read_field(field))
     }
 
     /// Write a raw configuration field.
@@ -190,7 +268,7 @@ impl GrappleProbeSession {
         if data.len() <= req.get_data_mut().len() {
             req.get_data_mut()[..data.len()].copy_from_slice(data);
         } else {
-            return Err(Error::ConfigValueError);
+            return Err(Error::Probe(ProbeError::ConfigValueError));
         }
         let len = req.commit(data.len());
 
@@ -199,16 +277,17 @@ impl GrappleProbeSession {
             if res.get_status() == 0 && res.get_field_id() == id {
                 Ok(())
             } else {
-                Err(Error::ConfigValueError)
+                Err(Error::Probe(ProbeError::ConfigValueError))
             }
         } else {
-            Err(Error::Timeout)
+            Err(Error::Probe(ProbeError::UnexpectedResponse))
         }
     }
 
     /// Write a raw configuration field (blocking).
+    #[cfg(feature = "std")]
     pub fn write_field_blocking(&mut self, id: u8, data: &[u8]) -> Result<(), Error> {
-        smol::block_on(self.write_field(id, data))
+        block_on(self.write_field(id, data))
     }
 
 	/// Reset the target.
@@ -222,15 +301,16 @@ impl GrappleProbeSession {
     }
 
     /// Reset the target (blocking).
+    #[cfg(feature = "std")]
     pub fn reset_blocking(&mut self, reset_type: ResetType) -> Result<(), Error> {
-        smol::block_on(self.reset(reset_type))
+        block_on(self.reset(reset_type))
     }
 
     async fn request<'a>(&mut self, buf: &'a mut [u8], req_len: usize) -> Result<proto::Packet<&'a [u8]>, Error> {
-        self.tx.write_all(&buf[..req_len]).await.or(Err(Error::USBError))?;
-        self.tx.flush().await.or(Err(Error::USBError))?;
-        let read_size = self.rx.read(buf).await.or(Err(Error::Timeout))?;
-        proto::Packet::try_parse_response(&buf[..read_size]).or(Err(Error::Timeout))
+        self.tx.write_all(&buf[..req_len]).await?;
+        self.tx.flush().await?;
+        let read_size = self.rx.read(buf).await.or(Err(Error::Probe(ProbeError::Timeout)))?;
+        proto::Packet::try_parse_response(&buf[..read_size]).or(Err(Error::Probe(ProbeError::ParseError)))
     }
 }
 
@@ -240,6 +320,9 @@ pub struct GrappleProbeSession {
     power_config: Option<PowerControl>,
 }
 
+#[cfg_attr(feature = "node", napi(object))]
+#[cfg_attr(any(feature = "wasm", feature = "node"), derive(Serialize, Deserialize))]
+#[cfg_attr(any(feature = "wasm", feature = "node"), serde(rename_all = "camelCase"))]
 pub struct Status {
     /// True if ground is detected.
     pub gnddet: bool,
@@ -250,6 +333,9 @@ pub struct Status {
 }
 
 #[derive(Clone)]
+#[cfg_attr(feature = "node", napi(object))]
+#[cfg_attr(any(feature = "wasm", feature = "node"), derive(Serialize, Deserialize))]
+#[cfg_attr(any(feature = "wasm", feature = "node"), serde(rename_all = "camelCase"))]
 pub struct PowerControl {
     /// True to enable the 5V Key power output.
     pub key5v_enable: bool,
