@@ -1,0 +1,31 @@
+{
+  "name": "@grapple-systems/grapple-probe",
+  "type": "module",
+  "description": "Library to interact with the Grapple Probe",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Grapple-Systems/grapple-probe"
+  },
+  "exports": {
+    "types": "./index.d.cts",
+    "node": "./index.cjs",
+    "default": "./grapple_probe.js"
+  },
+  "main": "./index.cjs",
+  "types": "./index.d.cts",
+  "files": [
+    "grapple_probe.js",
+    "grapple_probe.d.ts",
+    "grapple_probe_bg.wasm",
+    "index.cjs",
+    "index.d.cts",
+    "*.node"
+  ],
+  "devDependencies": {
+    "@napi-rs/cli": "^3.0.0"
+  },
+  "napi": {
+    "binaryName": "grapple_probe"
+  }
+}

@@ -97,13 +97,13 @@ struct PowerControlArgs {
 
 fn list(probes: impl Iterator<Item = GrappleProbe>) {
     for probe in probes {
-        println!("grapple probe: {}", probe.get_serial_number());
+        println!("grapple probe: {}", probe.get_serial_number().unwrap_or("<MissingSerial>"));
     }
 }
 
 fn status(probes: impl Iterator<Item = GrappleProbe>) {
     for probe in probes {
-        println!("grapple probe: {}", probe.get_serial_number());
+        println!("grapple probe: {}", probe.get_serial_number().unwrap_or("<MissingSerial>"));
         if let Ok(mut dap) = probe.open_cmsis_dap_blocking() {
             if let Ok(fw_version) = dap.get_firmware_version_blocking() {
                 println!("\tfw version: {}", fw_version);
@@ -126,7 +126,7 @@ fn status(probes: impl Iterator<Item = GrappleProbe>) {
 
 fn power_control(mut probes: impl Iterator<Item = GrappleProbe>, args: PowerControlArgs) {
     if let Some(probe) = probes.next() {
-        println!("grapple probe: {}", probe.get_serial_number());
+        println!("grapple probe: {}", probe.get_serial_number().unwrap_or("<MissingSerial>"));
         if let Ok(mut dap) = probe.open_cmsis_dap_blocking() {
             if let Ok(()) = dap.modify_power_config_blocking(|cfg| {
                     let mut changed = false;
@@ -167,7 +167,7 @@ fn power_control(mut probes: impl Iterator<Item = GrappleProbe>, args: PowerCont
 
 fn read_field(mut probes: impl Iterator<Item = GrappleProbe>, args: ReadConfigArgs) {
     if let Some(probe) = probes.next() {
-        println!("grapple probe: {}", probe.get_serial_number());
+        println!("grapple probe: {}", probe.get_serial_number().unwrap_or("<MissingSerial>"));
         if let Ok(mut dap) = probe.open_cmsis_dap_blocking() {
             if let Ok(field_data) = dap.read_field_blocking(args.id) {
                 println!("\t{}: {}", args.id, hex::encode(field_data));
@@ -183,7 +183,7 @@ fn read_field(mut probes: impl Iterator<Item = GrappleProbe>, args: ReadConfigAr
 
 fn write_field(mut probes: impl Iterator<Item = GrappleProbe>, args: WriteConfigArgs) {
     if let Some(probe) = probes.next() {
-        println!("grapple probe: {}", probe.get_serial_number());
+        println!("grapple probe: {}", probe.get_serial_number().unwrap_or("<MissingSerial>"));
         if let Ok(mut dap) = probe.open_cmsis_dap_blocking() {
             if dap.write_field_blocking(args.id, &args.data).is_ok() {
                 println!("\tsuccess");
@@ -202,20 +202,20 @@ fn write_field(mut probes: impl Iterator<Item = GrappleProbe>, args: WriteConfig
 fn panic(mut probes: impl Iterator<Item = GrappleProbe>) {
     if let Some(probe) = probes.next() {
         if let Ok(mut dap) = probe.open_cmsis_dap_blocking() {
-            println!("resetting: {}", probe.get_serial_number());
+            println!("resetting: {}", probe.get_serial_number().unwrap_or("<MissingSerial>"));
             let _ = dap.reset_blocking(grapple_probe::proto::ResetType::Panic);
         }
     }
 }
 
-fn main() {
+fn main() -> Result<(), grapple_probe::Error> {
     use clap::Parser;
 
     let args = Args::parse();
 
-    let probes = GrappleProbe::all_blocking()
+    let probes = GrappleProbe::all_blocking()?
         .filter(|probe| {
-            args.serial.as_ref().is_none_or(|serial| probe.get_serial_number() == serial.as_str())
+            args.serial.as_ref().is_none_or(|serial| probe.get_serial_number().is_ok_and(|s| s == serial.as_str()))
         });
 
     match args.command {
@@ -226,4 +226,5 @@ fn main() {
         Commands::WriteConfig(args) => write_field(probes, args),
         Commands::Panic => panic(probes),
     }
+    Ok(())
 }

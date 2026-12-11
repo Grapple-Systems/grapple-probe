@@ -13,11 +13,11 @@ A library for interfacing with the Grapple Probe.
 
 ```rust
 // Enumerate all connected Grapple Probes and print their status.
-for probe in grapple_probe::GrappleProbe::all() {
-    println!("grapple probe: {}", probe.get_serial_number());
+for probe in grapple_probe::GrappleProbe::all_blocking()? {
+    println!("grapple probe: {}", probe.get_serial_number().unwrap());
 
-    let mut dap = probe.open_cmsis_dap().unwrap();
-    let status = dap.get_status().unwrap();
+    let mut dap = probe.open_cmsis_dap_blocking().unwrap();
+    let status = dap.get_status_blocking().unwrap();
     println!("\ttvcc: {} mv, signal: {} mv", status.target_mv, status.signal_mv);
 }
 ```

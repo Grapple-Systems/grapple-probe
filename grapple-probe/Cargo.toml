@@ -11,9 +11,14 @@ repository = "https://github.com/Grapple-Systems/grapple-probe"
 description = "Library and tools to interact with the Grapple Probe"
 readme = "README.md"
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [features]
 default = ["std"]
-std = ["clap", "futures", "hex", "nusb", "smol"]
+std = ["clap", "hex", "nusb", "nusb/tokio", "tokio"]
+wasm = ["nusb", "nusb/tokio", "serde", "serde-wasm-bindgen", "wasm-bindgen", "wasm-bindgen-futures", "console_error_panic_hook", "tokio"]
+node = ["napi/async", "napi-derive", "nusb", "nusb/tokio", "serde", "tokio"]
 
 [[bin]]
 name = "grapple-probe-cli"
@@ -22,9 +27,15 @@ required-features = ["std"]
 
 [dependencies]
 clap = { version = "4.5.54", features = ["derive"], optional = true }
-futures = { version = "0.3", default-features = false, features = ["std"], optional = true }
+console_error_panic_hook = { version = "0.1", optional = true }
 hex = { version = "0.4.3", optional = true }
-nusb = { version = "0.2.1", optional = true, features = ["smol"] }
+napi = { version = "3", optional = true }
+napi-derive = { version = "3", optional = true }
+nusb = { version = "0.2.9", optional = true }
 num_enum = { version = "0.7.5", default-features = false }
 packet-gen = { version = "0.1", path = "../packet-gen" }
-smol = { version = "2", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde-wasm-bindgen = { version = "0.6", optional = true }
+tokio = { version = "1", default-features = false, features = ["sync", "io-util", "rt", "macros"], optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }

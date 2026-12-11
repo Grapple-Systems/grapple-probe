@@ -17,3 +17,11 @@ build
 
 # wireshark
 *.lz4
+
+# nodejs
+node_modules
+*.node
+grapple-probe/index.js
+grapple-probe/index.d.ts
+grapple-probe/test-node.cjs
+grapple-probe/pkg
